@@ -260,13 +260,13 @@ inline void optimize(Params& p) {
     double alpha = 200.0;
     double C1 = 0.6;
     double C2 = 2.0;
-    double eps_extr = 1e-3;
+    double eps_extr = 1e-2;
     double step = 1e-3;
 
     solveBVP(p);
     double g0 = calcMass(p);
 
-    for (int iter = 0; iter < 50; ++iter) {
+    for (int iter = 0; iter < 100; ++iter) {
         Params p1p = p; p1p.t1 += step;
         Params p1m = p; p1m.t1 -= step;
         Params p2p = p; p2p.t2 += step;
@@ -283,7 +283,6 @@ inline void optimize(Params& p) {
         double grad2 = (g2p - g2m) / (2.0 * step);
 
         if (std::sqrt(grad1 * grad1 + grad2 * grad2) < eps_extr) {
-            std::cout << "  Converged (gradient is small)." << std::endl;
             break;
         }
 
@@ -319,18 +318,11 @@ inline void optimize(Params& p) {
             double g_new = calcMass(p_new);
 
             if (g_new < g0) {
-                double diff = g0 - g_new;
                 p = p_new;
                 g0 = g_new;
                 alpha = C1 * alpha_i;
                 improved = true;
-
-                std::cout << "  Iter: " << iter << " | Fuel: " << g0 << " | Step: " << std::abs(dt1) << std::endl;
-
-                if (diff < 1e-3) {
-                    std::cout << "  Converged (improvement is negligible)." << std::endl;
-                    improved = false;
-                }
+                std::cout << "  Iter: " << iter << " | Fuel: " << g0 << " kg" << std::endl;
                 break;
             }
             else {

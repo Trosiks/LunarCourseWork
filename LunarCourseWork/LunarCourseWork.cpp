@@ -122,9 +122,9 @@ void write_report_table(lxw_workbook* wb, lxw_worksheet* ws, const std::vector<S
 int main() {
     SetConsoleOutputCP(CP_UTF8);
 
-    std::string excel_filename = "Result_72_17_3.xlsx";    // файл
+    std::string excel_filename = "Result_72_2.xlsx";    // файл
     std::string target_group = "72";    // группа
-    int target_variant = 17;     // вариант
+    int target_variant = 2;     // вариант
 
     double W_ist = 0, P1 = 0, P2 = 0, h11 = 0, h12 = 0, h21 = 0, h22 = 0;
     bool found = false;
@@ -182,7 +182,6 @@ int main() {
     lxw_workbook* workbook = workbook_new(excel_filename.c_str());
     lxw_worksheet* ws_res = workbook_add_worksheet(workbook, "Results");
     lxw_worksheet* ws_deriv = workbook_add_worksheet(workbook, "Derivatives");
-    lxw_worksheet* ws_orb = workbook_add_worksheet(workbook, "Intermediate_Orbits");
 
     worksheet_write_string(ws_res, 0, 0, "Param", NULL);
     worksheet_write_string(ws_res, 0, 1, "h11", NULL);
@@ -192,23 +191,6 @@ int main() {
 
     worksheet_write_string(ws_res, 1, 0, "t1", NULL);
     worksheet_write_string(ws_res, 2, 0, "t2", NULL);
-    worksheet_write_string(ws_res, 5, 0, "theta_dot1", NULL);
-    worksheet_write_string(ws_res, 6, 0, "theta_2", NULL);
-    worksheet_write_string(ws_res, 7, 0, "Fuel_cost", NULL);
-
-    worksheet_write_string(ws_res, 8, 0, "V_ideal (m/s)", NULL);
-    worksheet_write_string(ws_res, 9, 0, "V_k (m/s)", NULL);
-    worksheet_write_string(ws_res, 10, 0, "dV_loss (m/s)", NULL);
-
-    worksheet_write_string(ws_orb, 0, 0, "Param", NULL);
-    worksheet_write_string(ws_orb, 0, 1, "h11", NULL);
-    worksheet_write_string(ws_orb, 0, 2, "h12", NULL);
-    worksheet_write_string(ws_orb, 0, 3, "h21", NULL);
-    worksheet_write_string(ws_orb, 0, 4, "h22", NULL);
-    worksheet_write_string(ws_orb, 1, 0, "a (km)", NULL);
-    worksheet_write_string(ws_orb, 2, 0, "e", NULL);
-    worksheet_write_string(ws_orb, 3, 0, "r_a (km)", NULL);
-    worksheet_write_string(ws_orb, 4, 0, "r_p (km)", NULL);
 
     std::vector<Params> params(4);
     double h_arr[4] = { h11, h12, h21, h22 };
@@ -227,6 +209,10 @@ int main() {
         params[i].m0 = 3000.0;
     }
 
+    worksheet_write_string(ws_res, 5, 0, "theta_dot1", NULL);
+    worksheet_write_string(ws_res, 6, 0, "theta_2", NULL);
+    worksheet_write_string(ws_res, 7, 0, "Fuel_cost", NULL);
+
     for (int i = 0; i < 4; ++i) {
         std::cout << "Optimizing variant " << i + 1 << " of 4..." << std::endl;
 
@@ -234,21 +220,12 @@ int main() {
         optimize(params[i]);
 
         double cost = calcMass(params[i]);
-        double m_k = params[i].m0 - cost;
-
-        double V_ideal = params[i].W * std::log(params[i].m0 / m_k);
-        double V_k = std::sqrt(MU / (RM + params[i].h));
-        double dV_loss = V_ideal - V_k;
 
         worksheet_write_number(ws_res, 1, i + 1, params[i].t1, NULL);
         worksheet_write_number(ws_res, 2, i + 1, params[i].t2, NULL);
         worksheet_write_number(ws_res, 5, i + 1, params[i].theta_dot1, NULL);
         worksheet_write_number(ws_res, 6, i + 1, params[i].theta_2, NULL);
         worksheet_write_number(ws_res, 7, i + 1, cost, NULL);
-
-        worksheet_write_number(ws_res, 8, i + 1, V_ideal, NULL);
-        worksheet_write_number(ws_res, 9, i + 1, V_k, NULL);
-        worksheet_write_number(ws_res, 10, i + 1, dV_loss, NULL);
     }
 
     std::cout << "Calculating derivatives..." << std::endl;
@@ -273,35 +250,6 @@ int main() {
         std::vector<State> traj;
         std::vector<double> time_history;
         integrate(params[i], s, t_end, &traj, &time_history);
-
-        int idx_t1 = 0;
-        double min_diff = 1e9;
-        for (size_t k = 0; k < time_history.size(); ++k) {
-            if (std::abs(time_history[k] - params[i].t1) < min_diff) {
-                min_diff = std::abs(time_history[k] - params[i].t1);
-                idx_t1 = k;
-            }
-        }
-
-        double x1 = traj[idx_t1].x;
-        double y1 = traj[idx_t1].y;
-        double Vx1 = traj[idx_t1].Vx;
-        double Vy1 = traj[idx_t1].Vy;
-
-        double r1 = std::sqrt(x1 * x1 + (RM + y1) * (RM + y1));
-        double V1 = std::sqrt(Vx1 * Vx1 + Vy1 * Vy1);
-        double h_mom = x1 * Vy1 - (RM + y1) * Vx1;
-        double energy = V1 * V1 / 2.0 - MU / r1;
-
-        double a = -MU / (2.0 * energy);
-        double e = std::sqrt(std::abs(1.0 - (h_mom * h_mom) / (MU * a)));
-        double r_a = a * (1.0 + e);
-        double r_p = a * (1.0 - e);
-
-        worksheet_write_number(ws_orb, 1, i + 1, a / 1000.0, NULL);
-        worksheet_write_number(ws_orb, 2, i + 1, e, NULL);
-        worksheet_write_number(ws_orb, 3, i + 1, r_a / 1000.0, NULL);
-        worksheet_write_number(ws_orb, 4, i + 1, r_p / 1000.0, NULL);
 
         lxw_worksheet* ws_data = workbook_add_worksheet(workbook, names[i].c_str());
         write_trajectory_data(workbook, ws_data, traj, time_history, params[i], names[i]);
