@@ -2,6 +2,8 @@
 #include <cmath>
 #include <vector>
 #include <iostream>
+#include <algorithm>
+#include <limits>
 
 const double PI = 3.14159265358979323846;
 const double MU = 4.903e12;
@@ -9,363 +11,224 @@ const double RM = 1738000.0;
 const double TV = 14.0;
 const double DT = 0.1;
 const double MKONSTR = 615.0;
+const double EPS_R = 1e-5;
+const double EPS_THETA = 1e-10; 
+const double EPS_V = 1e-7; 
+const double EPS_EXTR = 1e-2; 
 
 struct State {
     double x, y, Vx, Vy, m;
+    double loss_control = 0.0, loss_gravity = 0.0;
 };
-
 struct Params {
-    double W;
-    double P1;
-    double P2;
-    double h;
-    double t1, t2;
-    double theta_dot1, theta_2;
-    double m0;
+    double W, P1, P2, h, t1, t2, theta_dot1, theta_2, m0;
 };
-
+inline double speed(const State& s) { return std::hypot(s.Vx, s.Vy); }
+inline double radius(const State& s) { return std::hypot(s.x, RM + s.y); }
 inline double getTheta(double t, const Params& p) {
-    if (t <= TV) return PI / 2.0;
-    if (t <= p.t1) return PI / 2.0 + p.theta_dot1 * (t - TV);
+    if (t <= TV) return PI / 2;
+    if (t <= p.t1) return PI / 2 + p.theta_dot1 * (t - TV);
     if (t < p.t2) return 0.0;
     return p.theta_2;
 }
-
 inline double getThrust(double t, const Params& p) {
-    if (t <= p.t1) return p.P1;
+    if (t < p.t1) return p.P1;
     if (t < p.t2) return 0.0;
     return p.P2;
 }
-
-inline State derivatives(const State& s, double t, const Params& p) {
-    double theta = getTheta(t, p);
-    double thrust = getThrust(t, p);
-    double r = std::sqrt(s.x * s.x + (RM + s.y) * (RM + s.y));
-    if (r < RM) r = RM;
-
-    double gx = -MU * s.x / std::pow(r, 3);
-    double gy = -MU * (RM + s.y) / std::pow(r, 3);
-    return {
-        s.Vx,
-        s.Vy,
-        (thrust / s.m) * std::cos(theta) + gx,
-        (thrust / s.m) * std::sin(theta) + gy,
-        -thrust / p.W
-    };
+inline int phase_at(double t, const Params& p) {
+    return t < TV ? 0 : t < p.t1 ? 1 : t < p.t2 ? 2 : 3;
 }
-
-inline void RK4Step(State& s, double& t, double dt, const Params& p) {
-    State k1 = derivatives(s, t, p);
-    State s2 = { s.x + 0.5 * dt * k1.x, s.y + 0.5 * dt * k1.y, s.Vx + 0.5 * dt * k1.Vx, s.Vy + 0.5 * dt * k1.Vy, s.m + 0.5 * dt * k1.m };
-    State k2 = derivatives(s2, t + 0.5 * dt, p);
-    State s3 = { s.x + 0.5 * dt * k2.x, s.y + 0.5 * dt * k2.y, s.Vx + 0.5 * dt * k2.Vx, s.Vy + 0.5 * dt * k2.Vy, s.m + 0.5 * dt * k2.m };
-    State k3 = derivatives(s3, t + 0.5 * dt, p);
-    State s4 = { s.x + dt * k3.x, s.y + dt * k3.y, s.Vx + dt * k3.Vx, s.Vy + dt * k3.Vy, s.m + dt * k3.m };
-    State k4 = derivatives(s4, t + dt, p);
-
-    s.x += dt * (k1.x + 2 * k2.x + 2 * k3.x + k4.x) / 6.0;
-    s.y += dt * (k1.y + 2 * k2.y + 2 * k3.y + k4.y) / 6.0;
-    s.Vx += dt * (k1.Vx + 2 * k2.Vx + 2 * k3.Vx + k4.Vx) / 6.0;
-    s.Vy += dt * (k1.Vy + 2 * k2.Vy + 2 * k3.Vy + k4.Vy) / 6.0;
-    s.m += dt * (k1.m + 2 * k2.m + 2 * k3.m + k4.m) / 6.0;
-    t += dt;
+inline State derivatives(const State& s, double t, const Params& p, int phase) {
+    double theta = phase == 0 ? PI / 2 : phase == 1 ? PI / 2 + p.theta_dot1 * (t - TV) : p.theta_2;
+    double thrust = phase == 2 ? 0.0 : phase == 3 ? p.P2 : p.P1;
+    double r = radius(s), V = speed(s);
+    double gx = -MU * s.x / (r * r * r), gy = -MU * (RM + s.y) / (r * r * r);
+    double ca = V > 1e-12 ? (std::cos(theta) * s.Vx + std::sin(theta) * s.Vy) / V : 1.0;
+    ca = (std::max)(-1.0, (std::min)(1.0, ca));
+    double grav = V > 1e-12 ? -(gx * s.Vx + gy * s.Vy) / V : -gy;
+    return { s.Vx,s.Vy,thrust / s.m * std::cos(theta) + gx,
+            thrust / s.m * std::sin(theta) + gy,-thrust / p.W,thrust / s.m * (1 - ca),grav };
 }
-
-inline double integrate(const Params& p, State& s, double& t_end, std::vector<State>* trajectory = nullptr, std::vector<double>* time_history = nullptr) {
-    double t = 0.0;
-    double Vk = std::sqrt(MU / (RM + p.h));
-    double V = std::sqrt(s.Vx * s.Vx + s.Vy * s.Vy);
-
-    if (trajectory) {
-        trajectory->clear();
-        if (time_history) time_history->clear();
-        trajectory->push_back(s);
-        if (time_history) time_history->push_back(t);
-    }
-
-    double dt = DT;
-    bool rhythmic_step = false;
-
-    while (V < Vk && t < 2000.0) {
-        double dt_current = dt;
-
-        if (t < p.t1 && t + dt_current > p.t1) {
-            dt_current = p.t1 - t;
-            rhythmic_step = true;
-        }
-        else if (t < p.t2 && t + dt_current > p.t2) {
-            dt_current = p.t2 - t;
-            rhythmic_step = true;
-        }
-
-        State s_prev = s;
-        double t_prev = t;
-
-        RK4Step(s, t, dt_current, p);
-        V = std::sqrt(s.Vx * s.Vx + s.Vy * s.Vy);
-
-        if (V >= Vk) {
-            double V_prev = std::sqrt(s_prev.Vx * s_prev.Vx + s_prev.Vy * s_prev.Vy);
-            double denom = V - V_prev;
-            double alpha = (denom > 1e-12) ? (Vk - V_prev) / denom : 1.0;
-
-            s.x = s_prev.x + alpha * (s.x - s_prev.x);
-            s.y = s_prev.y + alpha * (s.y - s_prev.y);
-            s.Vx = s_prev.Vx + alpha * (s.Vx - s_prev.Vx);
-            s.Vy = s_prev.Vy + alpha * (s.Vy - s_prev.Vy);
-            s.m = s_prev.m + alpha * (s.m - s_prev.m);
-            t = t_prev + alpha * (t - t_prev);
-            V = Vk;
-        }
-
-        if (trajectory) {
-            trajectory->push_back(s);
-            if (time_history) time_history->push_back(t);
-        }
-
-        if (rhythmic_step) {
-            dt = DT - dt_current;
-            rhythmic_step = false;
-        }
-        else {
-            dt = DT;
+inline State derivatives(const State& s, double t, const Params& p) { return derivatives(s, t, p, phase_at(t, p)); }
+inline State add_step(const State& s, const State& k, double d) {
+    return { s.x + d * k.x,s.y + d * k.y,s.Vx + d * k.Vx,s.Vy + d * k.Vy,s.m + d * k.m,
+            s.loss_control + d * k.loss_control,s.loss_gravity + d * k.loss_gravity };
+}
+inline void RK4Step(State& s, double& t, double dt, const Params& p, int phase) {
+    State k1 = derivatives(s, t, p, phase);
+    State k2 = derivatives(add_step(s, k1, dt / 2), t + dt / 2, p, phase);
+    State k3 = derivatives(add_step(s, k2, dt / 2), t + dt / 2, p, phase);
+    State k4 = derivatives(add_step(s, k3, dt), t + dt, p, phase);
+    s = add_step(s, k1, dt / 6); s = add_step(s, k2, dt / 3);
+    s = add_step(s, k3, dt / 3); s = add_step(s, k4, dt / 6); t += dt;
+}
+inline void RK4Step(State& s, double& t, double dt, const Params& p) { RK4Step(s, t, dt, p, phase_at(t, p)); }
+inline double invalid_cost() { return std::numeric_limits<double>::quiet_NaN(); }
+inline bool valid_state(const State& s) {
+    return std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.Vx) && std::isfinite(s.Vy) &&
+        std::isfinite(s.m) && s.m > 0 && radius(s) >= RM - 1e-6;
+}
+inline double integrate(const Params& p, State& s, double& t_end,
+    std::vector<State>* trajectory = nullptr, std::vector<double>* time_history = nullptr, double dt = DT) {
+    double t = 0.0; t_end = 0.0;
+    if (trajectory) trajectory->clear(); if (time_history) time_history->clear();
+    if (!(p.W > 0 && p.P1 > 0 && p.P2 > 0 && p.m0 > 0 && p.h > 0 && p.t1 > TV && p.t2 > p.t1 && p.t2 < 10000 && dt>0)) return invalid_cost();
+    const double Vk = std::sqrt(MU / (RM + p.h));
+    const double limits[] = { TV,p.t1,p.t2,10000.0 };
+    auto save = [&]() {if (trajectory) trajectory->push_back(s); if (time_history) time_history->push_back(t); };
+    save();
+    for (int phase = 0; phase < 4; ++phase) {
+        if (phase == 3 && speed(s) >= Vk) return invalid_cost();
+        while (t < limits[phase]) {
+            double d = (std::min)(dt, limits[phase] - t);
+            double thrust = phase == 2 ? 0.0 : phase == 3 ? p.P2 : p.P1;
+            if (s.m - thrust * d / p.W <= 0)return invalid_cost();
+            State next = s; double tn = t;
+            RK4Step(next, tn, d, p, phase);
+            if (!valid_state(next)) return invalid_cost();
+            if (phase == 3 && speed(next) >= Vk) {
+                double lo = 0, hi = d;
+                for (int j = 0; j < 42; ++j) {
+                    double mid = (lo + hi) / 2, tm = t; State q = s;
+                    RK4Step(q, tm, mid, p, phase);
+                    if (speed(q) < Vk) lo = mid; else hi = mid;
+                }
+                RK4Step(s, t, (lo + hi) / 2, p, phase); save(); t_end = t;
+                if (std::abs(speed(s) - Vk) > EPS_V) return invalid_cost();
+                return p.m0 - s.m;
+            }
+            s = next; t = tn;
+            if (std::abs(t - limits[phase]) < 1e-9) t = limits[phase];
+            save();
         }
     }
-    t_end = t;
-    return p.m0 - s.m;
+    t_end = t; return invalid_cost();
 }
-
 inline void residuals(const State& s, double h, double& dr, double& dtheta) {
-    double r = std::sqrt(s.x * s.x + (RM + s.y) * (RM + s.y));
-    double V = std::sqrt(s.Vx * s.Vx + s.Vy * s.Vy);
-
-    if (V < 1e-3) {
-        dr = 1e6;
-        dtheta = 1e6;
-        return;
-    }
-
-    dtheta = std::asin((s.x * s.Vx + (RM + s.y) * s.Vy) / (r * V));
-    dr = r - (RM + h);
+    dr = radius(s) - (RM + h);
+    dtheta = std::atan2(s.x * s.Vx + (RM + s.y) * s.Vy, (RM + s.y) * s.Vx - s.x * s.Vy);
 }
-
 inline double calcMass(const Params& p) {
-    State s = { 0, 0, 0, 0, p.m0 };
-    double t_end;
+    State s = { 0,0,0,0,p.m0 }; double t_end;
     return integrate(p, s, t_end);
 }
-
-inline void solveBVP(Params& p, int max_iters = 50) {
-    double eps_r = 1e-3;
-    double eps_theta = 1e-5;
-    double step = 1e-5;
-
+inline bool evaluate_bvp(const Params& p, double& dr, double& dtheta, double* cost = nullptr) {
+    State s = { 0,0,0,0,p.m0 }; double t_end;
+    double g = integrate(p, s, t_end);
+    if (!std::isfinite(g)) return false;
+    residuals(s, p.h, dr, dtheta); if (cost) *cost = g;
+    return std::isfinite(dr) && std::isfinite(dtheta);
+}
+inline bool solveBVP(Params& p, int max_iters = 50) {
+    const double h1 = 1e-7, h2 = 1e-6;
     for (int iter = 0; iter < max_iters; ++iter) {
-        State s0 = { 0, 0, 0, 0, p.m0 };
-        double t_end0;
-        integrate(p, s0, t_end0);
-        double dr0, dtheta0;
-        residuals(s0, p.h, dr0, dtheta0);
-
-        if (std::abs(dr0) < eps_r && std::abs(dtheta0) < eps_theta) break;
-        if (std::isnan(dr0) || std::isnan(dtheta0)) break;
-
-        Params p1 = p; p1.theta_dot1 += step;
-        State s1 = { 0, 0, 0, 0, p.m0 };
-        double t_end1;
-        integrate(p1, s1, t_end1);
-        double dr1, dtheta1;
-        residuals(s1, p.h, dr1, dtheta1);
-
-        Params p2 = p; p2.theta_2 += step;
-        State s2 = { 0, 0, 0, 0, p.m0 };
-        double t_end2;
-        integrate(p2, s2, t_end2);
-        double dr2, dtheta2;
-        residuals(s2, p.h, dr2, dtheta2);
-
-        double J11 = (dr1 - dr0) / step;
-        double J12 = (dr2 - dr0) / step;
-        double J21 = (dtheta1 - dtheta0) / step;
-        double J22 = (dtheta2 - dtheta0) / step;
-
+        double r, a; if (!evaluate_bvp(p, r, a)) return false;
+        if (std::abs(r) < EPS_R && std::abs(a) < EPS_THETA) return true;
+        Params p1 = p, p2 = p; p1.theta_dot1 += h1; p2.theta_2 += h2;
+        double r1, a1, r2, a2;
+        if (!evaluate_bvp(p1, r1, a1) || !evaluate_bvp(p2, r2, a2)) return false;
+        double J11 = (r1 - r) / h1 / 1e5, J12 = (r2 - r) / h2 / 1e5, J21 = (a1 - a) / h1, J22 = (a2 - a) / h2;
         double det = J11 * J22 - J12 * J21;
-        if (std::abs(det) < 1e-12) det = (det > 0 ? 1e-12 : -1e-12);
-
-        double d_theta_dot1 = -(J22 * dr0 - J12 * dtheta0) / det;
-        double d_theta_2 = -(-J21 * dr0 + J11 * dtheta0) / det;
-
-        double max_delta = 0.05;
-        if (std::abs(d_theta_dot1) > max_delta) d_theta_dot1 = (d_theta_dot1 > 0 ? 1.0 : -1.0) * max_delta;
-        if (std::abs(d_theta_2) > max_delta) d_theta_2 = (d_theta_2 > 0 ? 1.0 : -1.0) * max_delta;
-
-        p.theta_dot1 += d_theta_dot1;
-        p.theta_2 += d_theta_2;
+        if (!std::isfinite(det) || std::abs(det) < 1e-14) return false;
+        double d1 = -(J22 * r / 1e5 - J12 * a) / det, d2 = -(-J21 * r / 1e5 + J11 * a) / det;
+        bool accepted = false;
+        for (double scale = 1; scale >= 1.0 / 16384; scale *= 0.5) {
+            Params q = p; q.theta_dot1 += scale * d1; q.theta_2 += scale * d2;
+            double rn, an;
+            if (evaluate_bvp(q, rn, an) && std::hypot(rn / 1e5, an) < std::hypot(r / 1e5, a)) { p = q; accepted = true; break; }
+        }
+        if (!accepted) return false;
     }
+    double r, a; return evaluate_bvp(p, r, a) && std::abs(r) < EPS_R && std::abs(a) < EPS_THETA;
 }
-
-inline void find_initial_guess(Params& p) {
-    double best_mass = 1e9;
-    double best_t1 = p.t1;
-    double best_t2 = p.t2;
-
-    auto evaluate_point = [&](double t1, double t2) {
-        Params temp = p;
-        temp.t1 = t1;
-        temp.t2 = t2;
-        solveBVP(temp, 30);
-
-        State s = { 0, 0, 0, 0, temp.m0 };
-        double t_end;
-        integrate(temp, s, t_end);
-        double dr, dtheta;
-        residuals(s, temp.h, dr, dtheta);
-
-        if (std::abs(dr) < 10.0 && std::abs(dtheta) < 0.01) {
-            double cost = temp.m0 - s.m;
-            if (cost < best_mass && cost > 0) {
-                best_mass = cost;
-                best_t1 = t1;
-                best_t2 = t2;
-            }
-        }
-        };
-
-    std::cout << "  Grid search (minimizing fuel)..." << std::endl;
-    for (double t1 = 200; t1 <= 650; t1 += 50) {
-        for (double t2 = t1 + 100; t2 <= 1600; t2 += 100) {
-            evaluate_point(t1, t2);
-        }
+inline bool find_initial_guess(Params& p) {
+    Params trial = p;
+    if (solveBVP(trial)) { p = trial; return true; }
+    double best = 1e99; Params best_p = p;
+    std::cout << "  Grid search...\n";
+    for (double t1 = 200; t1 <= 650; t1 += 50) for (double t2 = t1 + 100; t2 <= 1600; t2 += 100) {
+        Params q = p; q.t1 = t1; q.t2 = t2;
+        if (!solveBVP(q, 30))continue;
+        double g = calcMass(q); if (std::isfinite(g) && g > 0 && g < best) { best = g; best_p = q; }
     }
-
-    std::cout << "  Best coarse point: t1=" << best_t1 << ", t2=" << best_t2 << ", Fuel=" << best_mass << std::endl;
-
-    double coarse_t1 = best_t1;
-    double coarse_t2 = best_t2;
-    best_mass = 1e9;
-
-    for (double t1 = coarse_t1 - 40; t1 <= coarse_t1 + 40; t1 += 10) {
-        for (double t2 = coarse_t2 - 80; t2 <= coarse_t2 + 80; t2 += 20) {
-            evaluate_point(t1, t2);
-        }
-    }
-
-    p.t1 = best_t1;
-    p.t2 = best_t2;
-    solveBVP(p, 50);
-    std::cout << "  Auto-found start: t1=" << p.t1 << ", t2=" << p.t2 << ", Fuel=" << best_mass << std::endl;
+    if (best == 1e99)return false;
+    p = best_p; return true;
 }
-
-inline void optimize(Params& p) {
-    double alpha = 200.0;
-    double C1 = 0.6;
-    double C2 = 2.0;
-    double eps_extr = 1e-3;
-    double step = 1e-3;
-
-    solveBVP(p);
-    double g0 = calcMass(p);
-
-    for (int iter = 0; iter < 50; ++iter) {
-        Params p1p = p; p1p.t1 += step;
-        Params p1m = p; p1m.t1 -= step;
-        Params p2p = p; p2p.t2 += step;
-        Params p2m = p; p2m.t2 -= step;
-
-        solveBVP(p1p); solveBVP(p1m); solveBVP(p2p); solveBVP(p2m);
-
-        double g1p = calcMass(p1p);
-        double g1m = calcMass(p1m);
-        double g2p = calcMass(p2p);
-        double g2m = calcMass(p2m);
-
-        double grad1 = (g1p - g1m) / (2.0 * step);
-        double grad2 = (g2p - g2m) / (2.0 * step);
-
-        if (std::sqrt(grad1 * grad1 + grad2 * grad2) < eps_extr) {
-            std::cout << "  Converged (gradient is small)." << std::endl;
-            break;
-        }
-
-        Params p_pp = p; p_pp.t1 += step; p_pp.t2 += step;
-        Params p_pm = p; p_pm.t1 += step; p_pm.t2 -= step;
-        Params p_mp = p; p_mp.t1 -= step; p_mp.t2 += step;
-        Params p_mm = p; p_mm.t1 -= step; p_mm.t2 -= step;
-
-        solveBVP(p_pp); solveBVP(p_pm); solveBVP(p_mp); solveBVP(p_mm);
-
-        double gpp = calcMass(p_pp);
-        double gpm = calcMass(p_pm);
-        double gmp = calcMass(p_mp);
-        double gmm = calcMass(p_mm);
-
-        double H11 = (g1p - 2.0 * g0 + g1m) / (step * step);
-        double H22 = (g2p - 2.0 * g0 + g2m) / (step * step);
-        double H12 = (gpp - gpm - gmp + gmm) / (4.0 * step * step);
-
-        double alpha_i = alpha;
-        bool improved = false;
-
-        for (int inner = 0; inner < 50; ++inner) {
-            double det = (H11 + alpha_i) * (H22 + alpha_i) - H12 * H12;
-            if (std::abs(det) < 1e-10) det = 1e-10;
-            double dt1 = -((H22 + alpha_i) * grad1 - H12 * grad2) / det;
-            double dt2 = -(-H12 * grad1 + (H11 + alpha_i) * grad2) / det;
-
-            Params p_new = p;
-            p_new.t1 += dt1;
-            p_new.t2 += dt2;
-            solveBVP(p_new);
-            double g_new = calcMass(p_new);
-
-            if (g_new < g0) {
-                double diff = g0 - g_new;
-                p = p_new;
-                g0 = g_new;
-                alpha = C1 * alpha_i;
-                improved = true;
-
-                std::cout << "  Iter: " << iter << " | Fuel: " << g0 << " | Step: " << std::abs(dt1) << std::endl;
-
-                if (diff < 1e-3) {
-                    std::cout << "  Converged (improvement is negligible)." << std::endl;
-                    improved = false;
+inline double objective(Params& p) { return solveBVP(p) ? calcMass(p) : invalid_cost(); }
+inline double offset_cost(const Params& p, double d1, double d2) {
+    Params q = p; q.t1 += d1; q.t2 += d2; return objective(q);
+}
+struct OptInfo { double gradient = 0, hmin = 0, hmax = 0, diff_step = 0, diff_step2 = 0; int iterations = 0; bool converged = false; };
+inline bool local_derivatives(const Params& p, double g, double d1, double d2, double& g1, double& g2, double& H11, double& H22, double& H12) {
+    double a = offset_cost(p, d1, 0), b = offset_cost(p, -d1, 0), c = offset_cost(p, 0, d2), e = offset_cost(p, 0, -d2);
+    double pp = offset_cost(p, d1, d2), pm = offset_cost(p, d1, -d2), mp = offset_cost(p, -d1, d2), mm = offset_cost(p, -d1, -d2);
+    if (!(std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(e) && std::isfinite(pp) && std::isfinite(pm) && std::isfinite(mp) && std::isfinite(mm)))return false;
+    g1 = (a - b) / (2 * d1); g2 = (c - e) / (2 * d2);
+    H11 = (a - 2 * g + b) / (d1 * d1); H22 = (c - 2 * g + e) / (d2 * d2); H12 = (pp - pm - mp + mm) / (4 * d1 * d2); return true;
+}
+inline void refine_t1(Params& p, double& g) {
+    const Params base = p;
+    double lo = -.1, hi = .1;
+    const double ratio = (std::sqrt(5.0) - 1.0) / 2.0;
+    auto cost = [&](double d) {Params q = base; q.t1 += d; double v = objective(q); if (!std::isfinite(v))return std::numeric_limits<double>::infinity(); if (v < g) { g = v; p = q; }return v; };
+    double x = hi - ratio * (hi - lo), y = lo + ratio * (hi - lo), fx = cost(x), fy = cost(y);
+    for (int i = 0; i < 32; ++i) { if (fx <= fy) { hi = y; y = x; fy = fx; x = hi - ratio * (hi - lo); fx = cost(x); } else { lo = x; x = y; fx = fy; y = lo + ratio * (hi - lo); fy = cost(y); } }
+}
+inline bool optimize(Params& p, OptInfo* info = nullptr, bool verbose = true) {
+    double g = objective(p); if (!std::isfinite(g))return false;
+    double alpha = .01; const double C1 = .6, C2 = 2.;
+    const double stages[] = { .5,.05,.01 };
+    OptInfo result;
+    for (double d : stages) {
+        alpha = (std::max)(alpha, 1e-10);
+        for (int iter = 0; iter < 100; ++iter) {
+            double g1, g2, A, B, C;
+            if (!local_derivatives(p, g, d, d, g1, g2, A, B, C))break;
+            result.gradient = std::hypot(g1, g2); result.diff_step = d;
+            result.hmin = (A + B - std::hypot(A - B, 2 * C)) / 2;
+            result.hmax = (A + B + std::hypot(A - B, 2 * C)) / 2;
+            if (result.gradient < 1e-5)break;
+            bool accepted = false;
+            for (int inner = 0; inner < 35; ++inner) {
+                double a = A + alpha, b = B + alpha, det = a * b - C * C;
+                if (a > 0 && det > 1e-18) {
+                    Params q = p; q.t1 -= (b * g1 - C * g2) / det; q.t2 -= (-C * g1 + a * g2) / det;
+                    double gn = objective(q);
+                    if (std::isfinite(gn) && gn < g - 1e-10) {
+                        p = q; g = gn; alpha *= C1; accepted = true; ++result.iterations;
+                        if (verbose)std::cout << "  Iter " << result.iterations << " | fuel=" << g << " | grad=" << result.gradient << "\n";
+                        break;
+                    }
                 }
-                break;
+                alpha *= C2;
             }
-            else {
-                alpha_i = C2 * alpha_i;
-            }
+            if (!accepted)break;
         }
-
-        if (!improved) {
-            break;
-        }
+        alpha = .01;
     }
+    double g1, g2, A, B, C;
+    double final_d1 = p.t2 > 2000 ? .0001 : .01, final_d2 = p.t2 > 2000 ? .1 : .01;
+    bool ok = local_derivatives(p, g, final_d1, final_d2, g1, g2, A, B, C);
+    if (p.t2 > 2000 && (!ok || std::hypot(g1, g2) >= EPS_EXTR)) {
+        refine_t1(p, g);
+        ok = local_derivatives(p, g, final_d1, final_d2, g1, g2, A, B, C);
+    }
+    if (ok) { result.gradient = std::hypot(g1, g2); result.diff_step = final_d1; result.diff_step2 = final_d2; result.hmin = (A + B - std::hypot(A - B, 2 * C)) / 2; result.hmax = (A + B + std::hypot(A - B, 2 * C)) / 2; }
+    if (!ok) { result.gradient = invalid_cost(); result.hmin = invalid_cost(); result.hmax = invalid_cost(); result.diff_step = final_d1; result.diff_step2 = final_d2; }
+    result.converged = ok && result.gradient < EPS_EXTR && result.hmin>0;
+    if (info)*info = result;
+    if (verbose) std::cout << "  Final gradient=" << result.gradient << " | min Hessian eigenvalue=" << result.hmin << " | " << (result.converged ? "local minimum test passed" : "local minimum NOT confirmed") << "\n";
+    return result.converged;
 }
-
-inline double diff_mass_pg_mkonstr(const Params& p) {
-    double delta_m = 10.0;
-    Params p_plus = p; p_plus.m0 += delta_m;
-    optimize(p_plus);
-    double m_pg_plus = p_plus.m0 - calcMass(p_plus) - (MKONSTR + delta_m);
-
-    Params p_base = p;
-    optimize(p_base);
-    double m_pg_base = p_base.m0 - calcMass(p_base) - MKONSTR;
-
-    return (m_pg_plus - m_pg_base) / delta_m;
+inline double diff_mass_pg_mkonstr(const Params& p, double delta_m = 1.0) {
+    Params plus = p, minus = p; plus.m0 += delta_m; minus.m0 -= delta_m;
+    if (!optimize(plus, nullptr, false) || !optimize(minus, nullptr, false))return invalid_cost();
+    double a = plus.m0 - calcMass(plus) - (MKONSTR + delta_m), b = minus.m0 - calcMass(minus) - (MKONSTR - delta_m);
+    return (a - b) / (2 * delta_m);
 }
-
-inline double diff_mass_pg_W(const Params& p) {
-    double delta_W = 10.0;
-    Params p_plus = p; p_plus.W += delta_W;
-    optimize(p_plus);
-    double m_pg_plus = p_plus.m0 - calcMass(p_plus) - MKONSTR;
-
-    Params p_base = p;
-    optimize(p_base);
-    double m_pg_base = p_base.m0 - calcMass(p_base) - MKONSTR;
-
-    return (m_pg_plus - m_pg_base) / delta_W;
+inline double diff_mass_pg_W(const Params& p, double delta_W = 1.0) {
+    Params plus = p, minus = p; plus.W += delta_W; minus.W -= delta_W;
+    if (!optimize(plus, nullptr, false) || !optimize(minus, nullptr, false))return invalid_cost();
+    return ((plus.m0 - calcMass(plus) - MKONSTR) - (minus.m0 - calcMass(minus) - MKONSTR)) / (2 * delta_W);
 }
